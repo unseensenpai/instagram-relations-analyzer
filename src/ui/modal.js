@@ -339,6 +339,16 @@ document.getElementById('btn-fetch-data').addEventListener('click', async () => 
     updateStatus(t('status.comparing'));
     processRelations(syncUserId);
 
+    // Liste farkı Instagram'ın sayfalama kayıplarına açık: atlanan bir
+    // takipçi doğrudan "takip etmiyor" listesine düşer. Kendi profilinde
+    // adayları gerçek arkadaşlık durumuyla doğrulayıp düzeltiyoruz.
+    const verifyRes = await verifyRelationCandidates(syncUserId, signal);
+    if (verifyRes === null) return;
+    if (verifyRes.corrected > 0) {
+      workingData.fetchMeta.verifiedCorrections = verifyRes.corrected;
+      processRelations(syncUserId);
+    }
+
     updateStatus(t('status.saving'));
     const saved = saveCacheData(syncUserId, syncUsername);
 
@@ -679,6 +689,10 @@ async function fetchAllRelations(targetUserId, type, expectedTotal = null, signa
   // following için sabit kronolojik sıra (order=date_followed_latest) + count=200
   // kullanmak Instagram'ın dinamik sıralama kaynaklı sayfa kayması/tekrarını önler.
   let useStableOrder = type === 'following';
+  // Sunucu page_size ile gerçek sayfa boyutunu bildirir; daha küçükse
+  // sonraki isteklerde onu kullanırız (bkz. aşağıdaki ofset koruması).
+  let requestCount = 200;
+  let offsetClamped = false;
 
   updateStatus(t('status.fetching', { label }));
 
@@ -686,7 +700,7 @@ async function fetchAllRelations(targetUserId, type, expectedTotal = null, signa
     if (signal?.aborted) return null;
 
     const orderParam = useStableOrder ? '&order=date_followed_latest' : '';
-    const url = `https://www.instagram.com/api/v1/friendships/${targetUserId}/${type}/?count=200${orderParam}&max_id=${encodeURIComponent(nextMaxId)}`;
+    const url = `https://www.instagram.com/api/v1/friendships/${targetUserId}/${type}/?count=${requestCount}${orderParam}&max_id=${encodeURIComponent(nextMaxId)}`;
     try {
       const response = await fetch(url, {
         signal,
@@ -729,6 +743,7 @@ async function fetchAllRelations(targetUserId, type, expectedTotal = null, signa
       pageCount += 1;
       if (Array.isArray(data.users)) {
         list = list.concat(data.users);
+        rememberProfilePics(data.users);
         for (const u of data.users) {
           const k = u?.pk != null ? `pk:${String(u.pk)}` : (u?.username ? `u:${u.username.toLowerCase()}` : '');
           if (k) seenKeys.add(k);
@@ -736,7 +751,32 @@ async function fetchAllRelations(targetUserId, type, expectedTotal = null, signa
       }
 
       const prevMaxId = nextMaxId;
+      const pageUsers = Array.isArray(data.users) ? data.users.length : 0;
       nextMaxId = data.next_max_id ? String(data.next_max_id) : '';
+
+      // Instagram'ın kendi arayüzü count=12 ister ve sunucu next_max_id'yi
+      // "ofset + dönen kişi sayısı" olarak verir (12 → 24 → 36...). Daha
+      // büyük count istendiğinde sunucu sayfayı kırpabiliyor ama ofseti
+      // istenen count kadar ilerletiyor; aradaki kişiler hiç gelmiyor ve
+      // karşılıklı takipleşilen hesaplar "takip etmiyor" listesine düşüyordu.
+      // Ofset sayısalsa, alınan kişi sayısından ileri asla atlamıyoruz.
+      // Fazladan tekrar gelen kişiler tekilleştirmeyle eleniyor.
+      const serverPageSize = Number(data.page_size);
+      if (Number.isInteger(serverPageSize) && serverPageSize > 0 && serverPageSize < requestCount) {
+        requestCount = serverPageSize;
+      }
+      if (/^\d*$/.test(prevMaxId) && pageUsers > 0) {
+        const received = Number(prevMaxId || 0) + pageUsers;
+        if (/^\d+$/.test(nextMaxId) && Number(nextMaxId) > received) {
+          console.warn(`IG Relations: ${type} offset jump ${prevMaxId || 0} → ${nextMaxId} with only ${pageUsers} users; clamping to ${received}`);
+          nextMaxId = String(received);
+          offsetClamped = true;
+        } else if (!nextMaxId && offsetClamped) {
+          // Sunucu "bitti" derken ofseti yine istenen count'a göre hesaplamış
+          // olabilir; boş sayfa gelene kadar alınan noktadan devam et.
+          nextMaxId = String(received);
+        }
+      }
       hasMore = !!nextMaxId && nextMaxId !== prevMaxId;
 
       updateStatus(buildProgressMessage(label, seenKeys.size, expectedTotal, hasMore, pageCount));
@@ -773,6 +813,84 @@ function processRelations(userId) {
 
   currentCache.notFollowingBack = currentCache.following.filter(u => !followerIds.has(String(u.pk)));
   currentCache.iNotFollowingBack = currentCache.followers.filter(u => !followingIds.has(String(u.pk)));
+}
+
+function getViewerUserId() {
+  return document.cookie.match(/(?:^|;\s*)ds_user_id=(\d+)/)?.[1] || '';
+}
+
+// Sadece hedef profil oturum sahibiyse çalışır: show_many, ilişkiyi
+// *görüntüleyen* hesaba göre döndürür. "Takip etmiyor" / "takip
+// etmediklerin" adaylarını gerçek durumla karşılaştırır ve listelerden
+// eksik kalan kullanıcıları geri ekler. Doğrulama başarısız olursa
+// (ağ, rate limit) sync'i bozmaz, liste farkıyla devam eder.
+// İptal edilirse `null` döner.
+async function verifyRelationCandidates(userId, signal) {
+  const result = { corrected: 0, verified: false };
+  const cache = profileCaches[userId];
+  if (!cache || getViewerUserId() !== String(userId)) return result;
+
+  const candidates = [
+    ...cache.notFollowingBack.map(u => ({ user: u, check: 'followed_by', into: 'followers' })),
+    ...cache.iNotFollowingBack.map(u => ({ user: u, check: 'following', into: 'following' }))
+  ].filter(c => c.user.pk);
+  if (candidates.length === 0) return result;
+
+  const csrfToken = document.cookie.match(/csrftoken=([^;]+)/)?.[1] || '';
+  const BATCH = 50;
+  const statuses = {};
+
+  for (let i = 0; i < candidates.length; i += BATCH) {
+    if (signal?.aborted) return null;
+    updateStatus(t('status.verifying', {
+      count: Math.min(i + BATCH, candidates.length),
+      total: candidates.length
+    }));
+
+    const ids = candidates.slice(i, i + BATCH).map(c => String(c.user.pk));
+    try {
+      const response = await fetch('https://www.instagram.com/api/v1/friendships/show_many/', {
+        method: 'POST',
+        signal,
+        headers: {
+          'X-IG-App-ID': CONFIG.appId,
+          'X-CSRFToken': csrfToken,
+          'X-Requested-With': 'XMLHttpRequest',
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        body: `user_ids=${ids.join(',')}`
+      });
+      if (!response.ok) {
+        console.warn('IG Relations: show_many failed', response.status);
+        break;
+      }
+      const data = await response.json();
+      Object.assign(statuses, data?.friendship_statuses || {});
+    } catch (err) {
+      if (err?.name === 'AbortError') return null;
+      console.warn('IG Relations: show_many error', err);
+      break;
+    }
+
+    if (i + BATCH < candidates.length) {
+      await sleepWithAbort(PAGE_DELAY_MS, signal).catch(() => {});
+      if (signal?.aborted) return null;
+    }
+  }
+
+  result.verified = Object.keys(statuses).length > 0;
+  for (const c of candidates) {
+    const st = statuses[String(c.user.pk)];
+    if (st && st[c.check] === true) {
+      cache[c.into].push(c.user);
+      result.corrected += 1;
+    }
+  }
+  if (result.corrected > 0) {
+    cache.followers = dedupeUsers(cache.followers);
+    cache.following = dedupeUsers(cache.following);
+  }
+  return result;
 }
 
 // Cache'e yazarken API'den gelen ham kullanıcı nesnesinin tamamını değil,
@@ -817,6 +935,9 @@ function saveCacheData(userId, username = CONFIG.targetUsername) {
 
     if (err.name === 'QuotaExceededError' || err.code === 22) {
       pruneOtherProfileCaches(cacheKey);
+      // Profil fotoğrafı adresleri ana cache'ten önce feda edilir
+      // (bellekteki kopya bu oturumda gösterilmeye devam eder).
+      try { localStorage.removeItem(PROFILE_PICS_KEY); } catch { /* ignore */ }
       try {
         localStorage.setItem(cacheKey, JSON.stringify(cacheObject));
         return true;
@@ -1032,6 +1153,70 @@ document.getElementById('ig-search-clear').addEventListener('click', () => {
   searchInput.focus();
 });
 
+// Profil fotoğrafı adresleri (pk -> url). Ana cache'e yazılmıyor: adresler
+// uzun ve birkaç gün sonra geçersizleşiyor. Ayrı, tekilleştirilmiş bir
+// anahtarda tutuluyor; kota dolarsa sessizce vazgeçiliyor ve liste baş
+// harf simgesiyle gösteriliyor.
+const PROFILE_PICS_KEY = 'ig_relations_pics';
+const PROFILE_PICS_MAX = 8000;
+const profilePics = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PROFILE_PICS_KEY) || '{}');
+    return new Map(Object.entries(raw && typeof raw === 'object' ? raw : {}));
+  } catch {
+    return new Map();
+  }
+})();
+let profilePicsSaveTimer = null;
+
+function rememberProfilePics(users) {
+  let changed = false;
+  for (const u of users) {
+    if (u?.pk == null || typeof u.profile_pic_url !== 'string') continue;
+    if (!u.profile_pic_url.startsWith('https://')) continue;
+    const pk = String(u.pk);
+    if (profilePics.get(pk) === u.profile_pic_url) continue;
+    profilePics.delete(pk); // en yeniyi sona taşı (eskiler önce budanır)
+    profilePics.set(pk, u.profile_pic_url);
+    changed = true;
+  }
+  if (!changed) return;
+  while (profilePics.size > PROFILE_PICS_MAX) {
+    profilePics.delete(profilePics.keys().next().value);
+  }
+  clearTimeout(profilePicsSaveTimer);
+  profilePicsSaveTimer = setTimeout(() => {
+    try {
+      localStorage.setItem(PROFILE_PICS_KEY, JSON.stringify(Object.fromEntries(profilePics)));
+    } catch (err) {
+      console.warn('IG Relations: could not persist profile pictures', err);
+    }
+  }, 1000);
+}
+
+function buildAvatar(user) {
+  const wrap = document.createElement('span');
+  wrap.className = 'ig-avatar';
+  const label = (user.username || user.full_name || '?').trim();
+  const initial = document.createElement('span');
+  initial.className = 'ig-avatar-initial';
+  initial.textContent = label.charAt(0).toUpperCase() || '?';
+  wrap.appendChild(initial);
+
+  const url = user.pk ? profilePics.get(String(user.pk)) : null;
+  if (url) {
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.alt = '';
+    img.referrerPolicy = 'no-referrer';
+    img.addEventListener('error', () => img.remove(), { once: true });
+    img.src = url;
+    wrap.appendChild(img);
+  }
+  return wrap;
+}
+
 function renderList(users, { compareKey = null, readOnly = false } = {}) {
   const listContainer = document.getElementById('ig-relations-user-list');
   listContainer.innerHTML = '';
@@ -1104,7 +1289,11 @@ function renderList(users, { compareKey = null, readOnly = false } = {}) {
       info.appendChild(oldSpan);
     }
 
-    li.appendChild(info);
+    const main = document.createElement('div');
+    main.className = 'ig-user-main';
+    main.appendChild(buildAvatar(user));
+    main.appendChild(info);
+    li.appendChild(main);
 
     // Aksiyon butonu veya rozet belirleme (çevrimdışı dosya görünümünde API aksiyonu gösterilmez)
     let actionType = null; // 'unfollow' | 'remove' | null
